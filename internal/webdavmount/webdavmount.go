@@ -2,6 +2,7 @@
 package webdavmount
 
 import (
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -104,24 +105,24 @@ type webdavDir struct {
 
 	w     *webdavFS
 	entry fs.Directory
+
+	// pos tracks the current read position for Readdir pagination.
+	pos int
+	// cachedEntries holds lazily-loaded directory entries for Readdir pagination.
+	cachedEntries []os.FileInfo
 }
 
 //nolint:gochecknoglobals
 var symlinksAreUnsupportedLogged = new(int32)
 
-// TODO: (bug) This incorrectly truncates the entries in the directory and does not allow pagination.
-func (d *webdavDir) Readdir(n int) ([]os.FileInfo, error) {
+func (d *webdavDir) loadEntries() error {
+	if d.cachedEntries != nil {
+		return nil
+	}
+
 	var fis []os.FileInfo
 
-	foundEntries := 0
-
 	err := d.entry.IterateEntries(d.ctx, func(innerCtx context.Context, e fs.Entry) error {
-		if n > 0 && n <= foundEntries {
-			return nil
-		}
-
-		foundEntries++
-
 		if _, isSymlink := e.(fs.Symlink); isSymlink {
 			if atomic.AddInt32(symlinksAreUnsupportedLogged, 1) == 1 {
 				log(d.ctx).Errorf("Mounting directories containing symbolic links using WebDAV is not supported. The link entries will be skipped.")
@@ -131,13 +132,45 @@ func (d *webdavDir) Readdir(n int) ([]os.FileInfo, error) {
 		}
 
 		fis = append(fis, &webdavFileInfo{e})
+
 		return nil
 	})
 	if err != nil {
-		return nil, errors.Wrap(err, "error reading directory")
+		return errors.Wrap(err, "error reading directory")
 	}
 
-	return fis, nil
+	d.cachedEntries = fis
+
+	return nil
+}
+
+func (d *webdavDir) Readdir(n int) ([]os.FileInfo, error) {
+	if err := d.loadEntries(); err != nil {
+		return nil, err
+	}
+
+	// n <= 0: return all remaining entries.
+	if n <= 0 {
+		remaining := d.cachedEntries[d.pos:]
+		d.pos = len(d.cachedEntries)
+
+		return remaining, nil
+	}
+
+	// n > 0: return at most n entries starting from current position.
+	if d.pos >= len(d.cachedEntries) {
+		return nil, io.EOF
+	}
+
+	end := d.pos + n
+	if end > len(d.cachedEntries) {
+		end = len(d.cachedEntries)
+	}
+
+	result := d.cachedEntries[d.pos:end]
+	d.pos = end
+
+	return result, nil
 }
 
 func (d *webdavDir) Stat() (os.FileInfo, error) {
@@ -189,7 +222,7 @@ func (w *webdavFS) OpenFile(ctx context.Context, path string, flags int, mode os
 
 	switch f := f.(type) {
 	case fs.Directory:
-		return &webdavDir{ctx, w, f}, nil
+		return &webdavDir{ctx: ctx, w: w, entry: f}, nil
 	case fs.File:
 		return &webdavFile{ctx: ctx, entry: f}, nil
 	}
